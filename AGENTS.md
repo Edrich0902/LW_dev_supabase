@@ -6,7 +6,7 @@ Shared Postgres backend for LW Portal 2.0 and LW App.
 
 - `migrations/` — ordered SQL migrations (source of truth for schema)
 - `config.toml` — local Supabase CLI config
-- `DEPLOYMENT_GUIDE.md` — production deploy, SMTP, FCM blueprint
+- `DEPLOYMENT_GUIDE.md` — production deploy (migrations, SMTP, **FCM ship checklist**, auth URLs)
 
 ## Conventions
 
@@ -33,6 +33,7 @@ Shared Postgres backend for LW Portal 2.0 and LW App.
 | Prayer notes / private / praise | `20260607100000` – `20260607150000` |
 | Pastoral blog | `20260607120000_add_pastoral_blog.sql` |
 | Preferred language | `20260607130000_add_user_profile_preferred_language.sql` |
+| Push notifications | `20260809120000_add_push_notifications.sql`, `20260809140000_push_dispatch_config_table.sql` + Edge `functions/send-push` |
 
 ## Local Development
 
@@ -44,7 +45,12 @@ supabase db status      # compare local vs linked remote
 
 ## Production
 
-See `DEPLOYMENT_GUIDE.md` for `supabase link`, `supabase db push`, SMTP, and auth URL configuration.
+See `DEPLOYMENT_GUIDE.md` for `supabase link`, `supabase db push`, SMTP, auth URLs, and **section 3 (Push / FCM)** when shipping notifications:
+
+1. Firebase service account + project id + APNs  
+2. Invent `PUSH_WEBHOOK_SECRET`  
+3. `supabase secrets set` + `db push` + `functions deploy send-push`  
+4. Upsert production rows in `private.push_dispatch_config` (do not leave local `host.docker.internal` values)
 
 ## Cross-Project Coordination
 

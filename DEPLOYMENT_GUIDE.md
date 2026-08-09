@@ -3,13 +3,13 @@
 This guide outlines the concrete requirements, configuration settings, and step-by-step walkthroughs for deploying the current local Supabase database changes to a production Supabase instance. It covers three main areas:
 1. **Database Migrations Deployment**
 2. **Custom SMTP Email Provider Integration**
-3. **Push Notifications Integration (FCM Backend & Mobile Blueprint)**
+3. **Push Notifications (FCM)** — keys, Edge secrets, production config ship checklist
 
 ---
 
 ## 1. Database Migrations Deployment
 
-The local Supabase project has **17 database migrations** located in `supabase/migrations/`. These define the schema for user profiles, bible interactions, tithes/offerings settings, prayer requests, events, app feedback, pastoral blogs, and the **Groups 2.0 / Group Feed** feature.
+The local Supabase project has database migrations located in `supabase/migrations/`. These define the schema for user profiles, bible interactions, tithes/offerings settings, prayer requests, events, app feedback, pastoral blogs, the **Groups 2.0 / Group Feed** feature, and **push notifications** (`user_device_tokens` + dispatch hooks).
 
 ### Prerequisites
 - Install the [Supabase CLI](https://supabase.com/docs/guides/local-development/cli/getting-started) on your local machine:
@@ -112,122 +112,174 @@ To ensure emails do not get flagged as spam:
 
 ---
 
-## 3. Push Notifications Integration (FCM)
+## 3. Push Notifications (FCM) — Production Ship Checklist
 
-Push notifications are deferred to the next phase of the roadmap. However, when we implement them, here is the full blueprint of requirements for backend and mobile integration.
+Use this section when promoting the push work from **local** to the **linked remote** Supabase project. Do not run production deploy steps while still iterating only on local.
 
-### High-Level Architecture
-1. **FCM Token Handshake**: Mobile app gets token from FCM and writes to `user_device_tokens` table.
-2. **Database Trigger Hook**: Insertion on `group_posts` triggers webhook calling Supabase Edge Function.
-3. **Delivery Flow**: The Edge Function queries members of the group, retrieves their device tokens, and dispatches the payload to the Firebase FCM v1 API.
+### 3.1 What was built
 
-### Requirement 1: Firebase Project Setup
-Because both Android (FCM) and iOS (APNs bridged through FCM) require Firebase:
-1. Create a project in the [Firebase Console](https://console.firebase.google.com/).
-2. Add your **Android App** (package name: `com.lewendewoordpaarl.lw_app` or similar) and download `google-services.json`. Put it in `LW_App/android/app/`.
-3. Add your **iOS App** (bundle ID: `com.lewendewoordpaarl.lwApp` or similar) and download `GoogleService-Info.plist`. Put it in `LW_App/ios/Runner/`.
-4. **iOS Certificate Setup**: 
-   - Go to Apple Developer account -> Certificates, Identifiers & Profiles -> Keys. Create an APNs key (`.p8`).
-   - In Firebase Console -> Project Settings -> Cloud Messaging -> iOS app configuration, upload the APNs key.
+| Piece | Location |
+|-------|----------|
+| Device tokens | `public.user_device_tokens` |
+| Blog first-send claim | `pastoral_posts.push_dispatched_at` |
+| Dispatch config (URL + shared secret) | `private.push_dispatch_config` |
+| Triggers → Edge | `public.invoke_send_push` via `pg_net` |
+| Edge Function | `supabase/functions/send-push/` |
+| Migrations | `20260809120000_add_push_notifications.sql`, `20260809140000_push_dispatch_config_table.sql` |
+| App | FCM token upsert, banners, deep links (LW_App) |
 
-### Requirement 2: Device Token Storage Table
-A migration must be written to store FCM tokens associated with users. Add this to a new migration file:
+**Events**
 
-```sql
--- Create table to map authenticated users to their active devices
-create table public.user_device_tokens (
-  id uuid default gen_random_uuid() primary key,
-  user_id uuid references auth.users(id) on delete cascade not null,
-  fcm_token text unique not null,
-  device_os text check (device_os in ('ios', 'android')),
-  created_at timestamp with time zone default timezone('utc'::text, now()) not null,
-  updated_at timestamp with time zone default timezone('utc'::text, now()) not null
-);
+| Event | When | Audience |
+|-------|------|----------|
+| `announcement_sent` | Announcement `pending` → `sent` | All FCM tokens |
+| `group_post_created` | New `group_posts` row | Active members **except** author |
+| `pastoral_blog_published` | First publish only (`push_dispatched_at` set once) | All FCM tokens (author included) |
 
--- Enable Row Level Security (RLS)
-alter table public.user_device_tokens enable row level security;
+**Do not** configure push with `ALTER DATABASE SET app.settings.*` — that requires superuser and fails in Studio. Use `private.push_dispatch_config` only.
 
--- Create policies so users can only manage their own device tokens
-create policy "Users can insert their own device tokens"
-  on public.user_device_tokens for insert
-  with check (auth.uid() = user_id);
+### 3.2 Keys and secrets — where they come from
 
-create policy "Users can view their own device tokens"
-  on public.user_device_tokens for select
-  using (auth.uid() = user_id);
+| Name | Where you get it | Used by | Notes |
+|------|------------------|---------|--------|
+| **Firebase service account JSON** | Firebase Console → Project settings (gear) → **Service accounts** → **Generate new private key** | Edge env `FIREBASE_SERVICE_ACCOUNT_KEY` | Full JSON file contents. **Never commit.** Used only for server-side FCM HTTP v1. |
+| **Firebase project ID** | Same JSON field `project_id`, or Firebase Project settings → General | Edge env `FIREBASE_PROJECT_ID` | Must match the project the mobile apps use. |
+| **PUSH_WEBHOOK_SECRET** | **You invent it** (`openssl rand -hex 32`) | (1) Edge secret, (2) DB row `private.push_dispatch_config` key `push_webhook_secret` | Same string in both places. Headers: `x-push-secret`. Not from Firebase or Supabase UI. |
+| **Supabase service role key** | Hosted: Dashboard → Project Settings → API → `service_role`. Local: `supabase status` | Edge only (`SUPABASE_SERVICE_ROLE_KEY`; auto on hosted when function is deployed) | **Never** put in Flutter app or Portal client. |
+| **Supabase project ref** | Dashboard URL `https://supabase.com/dashboard/project/<ref>` | Construct Edge URL below | Used in `edge_function_base_url`. |
+| **Edge base URL** | `https://<project-ref>.supabase.co/functions/v1` | DB row `edge_function_base_url` | No trailing path beyond `/functions/v1`. Function path `/send-push` is appended in SQL. |
+| **Android package / iOS bundle** | Already fixed: `com.lw.app.lw_app` / `com.lw.app.lwApp` | Firebase client apps + FlutterFire files | Already in repo. |
+| **APNs `.p8`** | Apple Developer → Keys | Firebase → Project settings → Cloud Messaging → Apple app | Key ID + Team ID + upload key. Required for **iOS** production push. |
+| **Android SHA-1 / SHA-256** | Debug/release keystores (`keytool` / Play App Signing) | Firebase Android app settings | Helps avoid client config issues. |
 
-create policy "Users can update their own device tokens"
-  on public.user_device_tokens for update
-  using (auth.uid() = user_id);
+`anon` key stays in the app for normal API/Auth. It is **not** used by `send-push`.
 
-create policy "Users can delete their own device tokens"
-  on public.user_device_tokens for delete
-  using (auth.uid() = user_id);
+### 3.3 Production deploy order
+
+Run from the `supabase/` directory with the CLI logged in and linked (`supabase link --project-ref <ref>`).
+
+**Step 1 — Firebase (if not already production-ready)**
+
+1. Confirm Android + iOS apps and FlutterFire config match production package/bundle IDs.
+2. Upload APNs `.p8` under Cloud Messaging for the iOS app.
+3. Generate service account private key; store outside git.
+4. Note `project_id`.
+
+**Step 2 — Create a webhook secret**
+
+```bash
+openssl rand -hex 32
+# save the output — used twice in the next steps
 ```
 
-### Requirement 3: Supabase Trigger & Edge Function (Backend)
-To trigger push notifications automatically when a new group post is published:
-1. **Create a Database Webhook** under the Database section in the Supabase Dashboard, targeting the `group_posts` table on `INSERT`.
-2. **Write a Deno Edge Function** (e.g. `supabase/functions/send-post-notification/index.ts`):
-   - It parses the incoming new post (which contains `group_id` and `author_id`).
-   - It queries `group_memberships` view to find all active member IDs in that group.
-   - It queries `user_device_tokens` to extract the `fcm_token` values for those members.
-   - It requests a secure OAuth2 access token for FCM using a Google Service Account credentials JSON.
-   - It sends a POST request to the FCM v1 endpoint: `https://fcm.googleapis.com/v1/projects/<your-firebase-project-id>/messages:send` with the notification payload (title: "Nuwe Groepskrywe", body: post preview text).
-3. **Configure Secrets**:
-   - Generate a private key JSON from Firebase Console > Project Settings > Service Accounts.
-   - Set it as a Supabase Secret:
-     ```bash
-     supabase secrets set FIREBASE_SERVICE_ACCOUNT_KEY='{"type": "service_account", ...}'
-     ```
+**Step 3 — Set Edge Function secrets on the remote project**
 
-### Requirement 4: Flutter Mobile App Integration
-1. Add the dependencies to `pubspec.yaml`:
-   ```yaml
-   dependencies:
-     firebase_core: ^2.27.0
-     firebase_messaging: ^14.7.19
-     flutter_local_notifications: ^16.3.1
-   ```
-2. Initialize Firebase and configure background notification handling in `lib/main.dart` or a specialized service:
-   ```dart
-   import 'package:firebase_core/firebase_core.dart';
-   import 'package:firebase_messaging/firebase_messaging.dart';
+```bash
+# Paste the entire service account JSON as the value (single line / escaped as needed)
+supabase secrets set FIREBASE_SERVICE_ACCOUNT_KEY='{"type":"service_account",...}'
+supabase secrets set FIREBASE_PROJECT_ID='your-firebase-project-id'
+supabase secrets set PUSH_WEBHOOK_SECRET='the-hex-from-step-2'
+```
 
-   Future<void> _firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-     await Firebase.initializeApp();
-     // Handle background message
-   }
+Hosted functions already receive `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`; you normally do not set those manually.
 
-   void initNotifications() async {
-     await Firebase.initializeApp();
-     FirebaseMessaging.onBackgroundMessage(_firebaseMessagingBackgroundHandler);
-     
-     // Request permission (essential on iOS)
-     NotificationSettings settings = await FirebaseMessaging.instance.requestPermission(
-       alert: true,
-       badge: true,
-       sound: true,
-     );
-     
-     if (settings.authorizationStatus == AuthorizationStatus.authorized) {
-       // Retrieve the device's FCM Token
-       String? token = await FirebaseMessaging.instance.getToken();
-       if (token != null) {
-         // Call your Supabase client to upsert into user_device_tokens table
-         await saveTokenToSupabase(token);
-       }
-     }
-     
-     // Handle Foreground Messages
-     FirebaseMessaging.onMessage.listen((RemoteMessage message) {
-       // Display local notification banner if app is open
-     });
+**Step 4 — Push migrations**
 
-     // Handle User tapping on notification from background
-     FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
-       // Extract group_id from message.data and navigate:
-       // Navigator.push(context, MaterialPageRoute(builder: (_) => GroupFeedPage(groupId: message.data['group_id'])));
-     });
-   }
-   ```
+```bash
+supabase db push
+```
+
+Applies push tables, triggers, and seeds **local** defaults into `private.push_dispatch_config` (`host.docker.internal...`). Those local URLs are **wrong for production** — fix in the next step.
+
+**Step 5 — Overwrite dispatch config for production**
+
+In **production** SQL Editor (or `psql` as a privileged role):
+
+```sql
+insert into private.push_dispatch_config (key, value) values
+  (
+    'edge_function_base_url',
+    'https://YOUR_PROJECT_REF.supabase.co/functions/v1'
+  ),
+  (
+    'push_webhook_secret',
+    'SAME_HEX_AS_PUSH_WEBHOOK_SECRET_IN_STEP_3'
+  )
+on conflict (key) do update set value = excluded.value;
+```
+
+Replace:
+
+- `YOUR_PROJECT_REF` with the real ref  
+- secret with the **exact** string from Step 2/3  
+
+Verify:
+
+```sql
+select key, left(value, 60) as value_preview
+from private.push_dispatch_config
+order by key;
+```
+
+**Step 6 — Deploy the Edge Function**
+
+```bash
+supabase functions deploy send-push
+```
+
+(`config.toml` has `verify_jwt = false`; auth is the shared `x-push-secret` only.)
+
+**Step 7 — Smoke production**
+
+1. Production app build points at production Supabase.
+2. Sign in on a real device → row in `user_device_tokens`.
+3. Portal Send announcement / leader group post / first blog publish.
+4. Function logs: Dashboard → Edge Functions → `send-push` → Logs.
+5. Optional manual:
+
+```bash
+curl -i -X POST 'https://YOUR_PROJECT_REF.supabase.co/functions/v1/send-push' \
+  -H 'Content-Type: application/json' \
+  -H 'x-push-secret: SAME_HEX_AS_STEP_2' \
+  -d '{"event":"announcement_sent","entity_id":"<uuid-of-a-sent-announcement>"}'
+```
+
+### 3.4 Payload contract (app deep links)
+
+| `data.type` | Extra data keys | Opens |
+|-------------|-----------------|-------|
+| `announcement` | `announcement_id` | User announcements list |
+| `group_post` | `group_id`, `post_id` | Group feed |
+| `pastoral_blog` | `post_id` | Pastoral blog reader |
+
+### 3.5 Local development (recap only)
+
+Already validated path when iterating:
+
+- `supabase start` + migrations applied  
+- `supabase functions serve send-push --env-file .env.push.local --no-verify-jwt`  
+- `.env.push.local`: `FIREBASE_SERVICE_ACCOUNT_KEY`, `FIREBASE_PROJECT_ID`, `PUSH_WEBHOOK_SECRET`, plus local `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` from `supabase status`  
+- Config rows typically:  
+  - `edge_function_base_url` = `http://host.docker.internal:54321/functions/v1`  
+  - `push_webhook_secret` = same as local env  
+
+Do **not** leave production config pointing at `host.docker.internal`.
+
+### 3.6 Troubleshooting
+
+| Symptom | Check |
+|---------|--------|
+| `permission denied to set parameter "app.settings..."` | Expected — use `private.push_dispatch_config`, not `ALTER DATABASE`. |
+| Triggers no-op, no HTTP | Config keys missing/empty; see warnings on `invoke_send_push`. |
+| `401` from function | `push_webhook_secret` ≠ Edge `PUSH_WEBHOOK_SECRET`. |
+| `sent: 0`, `no_tokens` | User never registered FCM (permission / not logged in). |
+| FCM auth errors | Service account JSON malformed, wrong project id, or key not enabled for FCM. |
+| Group author gets no push | By design. |
+| Blog republish no push | By design (`push_dispatched_at` already set). |
+| iOS only broken | APNs key not uploaded / wrong Team/Key ID / no physical device. |
+
+### 3.7 Security
+
+- Service account JSON + `PUSH_WEBHOOK_SECRET` + `service_role` never in app repositories or client env files committed to git.
+- `private.push_dispatch_config` is not granted to `anon` / `authenticated`.
+- Invalid FCM tokens cleaned by the Edge Function on error.

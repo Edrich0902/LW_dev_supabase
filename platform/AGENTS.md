@@ -53,7 +53,7 @@ Keep these for deep context on specific domains — they are not duplicated in A
 | `LW_App/docs/groups-feed-handoff.md` | Groups 2.0 + feed: backend contract, mobile UX, portal moderation |
 | `LW_Portal_2.0/docs/events.md` | Events calendar quirks (drag behaviour, RSVP scope) |
 | `LW_App/THEME.md` | Flutter design tokens and branding |
-| `supabase/DEPLOYMENT_GUIDE.md` | Production migrations, SMTP, FCM blueprint |
+| `supabase/DEPLOYMENT_GUIDE.md` | Production migrations, SMTP, FCM ship checklist (keys + config table) |
 | `LW_App/docs/i18n-plan.md` | Future English/Afrikaans i18n (not yet implemented) |
 
 Delivered or superseded planning docs are in `docs/archive/` under each project.

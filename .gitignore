@@ -6,6 +6,7 @@
 # env files
 .env
 .env.local
+.env.push.local
 
 # OS / misc
 .DS_Store
