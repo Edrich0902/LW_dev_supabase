@@ -224,10 +224,10 @@ order by key;
 **Step 6 — Deploy the Edge Function**
 
 ```bash
-supabase functions deploy send-push
+# Prefer --no-verify-jwt so the gateway does not require Authorization;
+# auth is the shared x-push-secret inside the function (see [functions.send-push] in config.toml).
+supabase functions deploy send-push --no-verify-jwt
 ```
-
-(`config.toml` has `verify_jwt = false`; auth is the shared `x-push-secret` only.)
 
 **Step 7 — Smoke production**
 
